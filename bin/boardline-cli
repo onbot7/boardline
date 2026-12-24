@@ -1,0 +1,283 @@
+#!/usr/bin/env bash
+# Build (or attach to) the Boardline headless tmux session.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+DEMO=0
+SIDE=auto
+TIME=8
+ENGINE=""
+SESSION=boardline
+SOCKET=""
+NO_VIEWER=0
+NO_TERMINAL=0
+
+usage() {
+  cat <<'EOF'
+Usage: bin/boardline-cli [--demo] [--side auto|white|black] [--time SECONDS]
+                         [--engine PATH] [--session NAME] [--socket PATH]
+                         [--no-viewer]
+
+Builds a tmux session with three panes in window "main":
+  mirror   workers/mirror_worker.py (scrcpy or --demo board)
+  control  workers/control.py (state machine, Stockfish, keys p/a/f/r/q, ←/→ time)
+  status   live status snapshot (watch-style loop)
+The control log is written to <socket>.log.
+
+When a display is present and --no-viewer is not passed, also launches the
+thin PyQt6 viewer window (viewer.py) in a tmux window named "viewer".
+Without --demo the mirror worker connects to the USB phone (ANDROID_SERIAL).
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --demo) DEMO=1; shift ;;
+    --side) SIDE="${2:?--side needs auto|white|black}"; shift 2 ;;
+    --time) TIME="${2:?--time needs a number}"; shift 2 ;;
+    --engine) ENGINE="${2:?--engine needs a path}"; shift 2 ;;
+    --session) SESSION="${2:?--session needs a name}"; shift 2 ;;
+    --socket) SOCKET="${2:?--socket needs a path}"; shift 2 ;;
+    --no-viewer) NO_VIEWER=1; shift ;;
+    --no-terminal) NO_TERMINAL=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+case "$SIDE" in
+  auto|white|black) ;;
+  *) echo "--side must be auto, white or black" >&2; exit 2 ;;
+esac
+
+SOCKET="${SOCKET:-/tmp/boardline-$(id -u).sock}"
+SOCKET_BASE="${SOCKET%.sock}"
+FRAME="${SOCKET_BASE}.frame.jpg"
+STATE="${SOCKET_BASE}.state.json"
+LOG="${SOCKET}.log"
+STATUS="${SOCKET}.status"
+CMD="${SOCKET}.cmd"
+
+# Runtime environment goes only to the worker/viewer commands below. Do not
+# export it here: konsole and the tmux server inherit this script's
+# environment, and a shell opened from them must be free of Boardline's
+# SCRCPY_SERVER_PATH (otherwise the user's own scrcpy 4.0 tries to launch
+# our 5.1 server and fails the version check) and engine variables.
+RUNTIME_PATH="$PATH"
+RUNTIME_SITE="${PYTHONPATH:-}"
+RUNTIME_LIB="${LD_LIBRARY_PATH:-}"
+RUNTIME_QT="${QT_PLUGIN_PATH:-}"
+if [[ -e /etc/NIXOS ]]; then
+  if [[ ! -x .runtime/bin/stockfish || runtime.nix -nt .runtime ]]; then
+    nix-build runtime.nix -o .runtime >/dev/null
+  fi
+  RUNTIME_PATH="$ROOT/.runtime/bin:$RUNTIME_PATH"
+  RUNTIME_SITE="$ROOT/.runtime/lib/python3.13/site-packages${RUNTIME_SITE:+:$RUNTIME_SITE}"
+  RUNTIME_QT="/run/current-system/sw/lib/qt-6/plugins${RUNTIME_QT:+:$RUNTIME_QT}"
+  RUNTIME_LIB="$ROOT/.runtime/lib${RUNTIME_LIB:+:$RUNTIME_LIB}"
+fi
+SERVER_PATH="${SCRCPY_SERVER_PATH:-}"
+if [[ -z "$SERVER_PATH" && -f "$ROOT/.runtime/share/scrcpy/scrcpy-server" ]]; then
+  SERVER_PATH="$ROOT/.runtime/share/scrcpy/scrcpy-server"
+fi
+ENGINE_PATH="${STOCKFISH:-}"
+ENGINE_EVAL="${EVALFILE:-}"
+if [[ -x "$ROOT/engines/stockfish19" && -z "$ENGINE_PATH" ]]; then
+  ENGINE_PATH="$ROOT/engines/stockfish19"
+  ENGINE_EVAL="$ROOT/engines/nn-f12a5c2e781c.nnue"
+fi
+
+PY="$ROOT/.venv/bin/python"
+if [[ ! -x "$PY" ]]; then
+  echo "Missing .venv/bin/python. Run ./run once (or create the uv venv) first." >&2
+  exit 1
+fi
+
+ENV_ARGS=(env
+  "PATH=$RUNTIME_PATH"
+  "PYTHONPATH=$RUNTIME_SITE"
+  "LD_LIBRARY_PATH=$RUNTIME_LIB"
+  "SCRCPY_SERVER_PATH=$SERVER_PATH"
+  "STOCKFISH=$ENGINE_PATH"
+  "EVALFILE=$ENGINE_EVAL")
+if [[ $DEMO -eq 0 && -n "${ANDROID_SERIAL:-}" ]]; then
+  ENV_ARGS+=("ANDROID_SERIAL=$ANDROID_SERIAL")
+fi
+
+MIRROR_ARGS=("$PY" "$ROOT/workers/mirror_worker.py" --side "$SIDE" --socket "$SOCKET")
+CONTROL_ARGS=("$PY" "$ROOT/workers/control.py" --side "$SIDE" --time "$TIME" --socket "$SOCKET" --log "$LOG" --status "$STATUS" --cmd-file "$CMD")
+if [[ $DEMO -eq 1 ]]; then
+  MIRROR_ARGS+=(--demo)
+  CONTROL_ARGS+=(--demo)
+fi
+if [[ -n "$ENGINE" ]]; then
+  CONTROL_ARGS+=(--engine "$ENGINE")
+fi
+
+VIEWER_ARGS=("$PY" "$ROOT/viewer.py" --socket "$SOCKET")
+HAS_DISPLAY=0
+if [[ -n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}" ]]; then
+  HAS_DISPLAY=1
+fi
+VIEWER_QPA="${QT_QPA_PLATFORM:-}"
+if [[ -z "$VIEWER_QPA" ]]; then
+  if [[ -n "${DISPLAY:-}" ]]; then
+    VIEWER_QPA=xcb
+  else
+    VIEWER_QPA=wayland
+  fi
+fi
+VIEWER_ENV_ARGS=(env
+  "PATH=$RUNTIME_PATH"
+  "PYTHONPATH=$RUNTIME_SITE"
+  "LD_LIBRARY_PATH=$RUNTIME_LIB"
+  "DISPLAY=${DISPLAY:-}"
+  "WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-}"
+  "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-}"
+  "XAUTHORITY=${XAUTHORITY:-}"
+  "QT_QPA_PLATFORM=$VIEWER_QPA"
+  "QT_PLUGIN_PATH=$RUNTIME_QT")
+
+quote() { printf '%q ' "$@"; }
+
+# The engine is pinned to the two physical cores (0,1) inside
+# workers/control.py; mirror, control and the viewer run on the SMT
+# siblings (2,3) where the CPU count allows it.
+WORKER_PIN=""
+if [[ "$(nproc 2>/dev/null || echo 0)" -ge 4 ]] && command -v taskset >/dev/null 2>&1; then
+  WORKER_PIN="taskset -c 2,3"
+fi
+if [[ -n "$WORKER_PIN" ]]; then
+  MIRROR_CMD="cd $(printf '%q' "$ROOT") && exec $WORKER_PIN $(quote "${ENV_ARGS[@]}" "${MIRROR_ARGS[@]}")"
+  CONTROL_CMD="cd $(printf '%q' "$ROOT") && exec $WORKER_PIN $(quote "${ENV_ARGS[@]}" "${CONTROL_ARGS[@]}")"
+  VIEWER_CMD="cd $(printf '%q' "$ROOT") && exec $WORKER_PIN $(quote "${VIEWER_ENV_ARGS[@]}" "${VIEWER_ARGS[@]}")"
+else
+  MIRROR_CMD="cd $(printf '%q' "$ROOT") && exec $(quote "${ENV_ARGS[@]}" "${MIRROR_ARGS[@]}")"
+  CONTROL_CMD="cd $(printf '%q' "$ROOT") && exec $(quote "${ENV_ARGS[@]}" "${CONTROL_ARGS[@]}")"
+  VIEWER_CMD="cd $(printf '%q' "$ROOT") && exec $(quote "${VIEWER_ENV_ARGS[@]}" "${VIEWER_ARGS[@]}")"
+fi
+STATUS_CMD="exec bash -c 'while :; do clear 2>/dev/null || true; cat \"$STATUS\" 2>/dev/null || echo \"waiting for status...\"; echo; sleep 0.5; done'"
+
+TMUX_BIN="$(command -v tmux || true)"
+if [[ -z "$TMUX_BIN" ]]; then
+  for cand in /nix/store/*-tmux-*/bin/tmux; do
+    if [[ -x "$cand" ]]; then TMUX_BIN="$cand"; fi
+  done
+fi
+
+mkdir -p "$(dirname "$SOCKET")"
+
+if [[ -z "$TMUX_BIN" ]]; then
+  echo "tmux not found. Start the processes manually:" >&2
+  echo "  mirror : $MIRROR_CMD"
+  echo "  control: $CONTROL_CMD"
+  echo "  status : $STATUS_CMD"
+  if [[ $NO_VIEWER -eq 0 && $HAS_DISPLAY -eq 1 ]]; then
+    echo "  viewer : $VIEWER_CMD"
+  fi
+  exit 0
+fi
+
+# Reuse an existing session only when its worker and controller processes
+# are alive. A closed terminal window can leave a dead tmux session behind
+# (only the status pane); that must be rebuilt instead of blocking launch.
+REUSED=0
+if "$TMUX_BIN" has-session -t "$SESSION" 2>/dev/null; then
+  if pgrep -f "$ROOT/workers/control\.py.*--socket $SOCKET" >/dev/null 2>&1 && \
+     pgrep -f "$ROOT/workers/mirror_worker\.py.*--socket $SOCKET" >/dev/null 2>&1; then
+    echo "tmux session '$SESSION' is already running; reusing."
+    REUSED=1
+  else
+    echo "tmux session '$SESSION' is stale (worker/control not running); rebuilding."
+    "$TMUX_BIN" kill-session -t "$SESSION" >/dev/null 2>&1 || true
+  fi
+fi
+
+if [[ $REUSED -eq 0 ]]; then
+  : > "$LOG"
+  : > "$STATUS"
+  : > "$CMD"
+  rm -f "$FRAME" "$STATE" "$FRAME.tmp$$" "$STATE.tmp" 2>/dev/null || true
+  P0=$("$TMUX_BIN" new-session -d -P -F '#{pane_id}' -s "$SESSION" -n main -c "$ROOT" "$MIRROR_CMD")
+  P1=$("$TMUX_BIN" split-window -h -P -F '#{pane_id}' -t "$P0" -c "$ROOT" "$CONTROL_CMD")
+  P2=$("$TMUX_BIN" split-window -v -P -F '#{pane_id}' -t "$P1" -l 12 -c "$ROOT" "$STATUS_CMD")
+  "$TMUX_BIN" select-pane -t "$P0" -T mirror
+  "$TMUX_BIN" select-pane -t "$P1" -T control
+  "$TMUX_BIN" select-pane -t "$P2" -T status
+  "$TMUX_BIN" select-pane -t "$P1"
+elif [[ -t 1 ]]; then
+  # Launched from an interactive shell with a live session: just attach.
+  exec "$TMUX_BIN" attach-session -t "$SESSION"
+fi
+
+if [[ $NO_VIEWER -eq 0 && $HAS_DISPLAY -eq 1 ]]; then
+  if ! "$TMUX_BIN" list-windows -t "$SESSION" -F '#{window_name}' 2>/dev/null | grep -qx viewer; then
+    P4=$("$TMUX_BIN" new-window -d -P -F '#{pane_id}' -t "$SESSION" -n viewer -c "$ROOT" "$VIEWER_CMD")
+    "$TMUX_BIN" select-pane -t "$P4" -T viewer
+    echo "Viewer window launched (QT_QPA_PLATFORM=$VIEWER_QPA DISPLAY=${DISPLAY:-})"
+  else
+    echo "Viewer window already running."
+  fi
+elif [[ $NO_VIEWER -eq 1 ]]; then
+  echo "Viewer disabled by --no-viewer"
+else
+  echo "No display detected; viewer not launched"
+fi
+
+# Screen titles so the KWin layout script can find the two windows.
+"$TMUX_BIN" set-option -t "$SESSION" set-titles on >/dev/null 2>&1 || true
+"$TMUX_BIN" set-option -t "$SESSION" set-titles-string 'Boardline CLI' >/dev/null 2>&1 || true
+
+arrange_windows() {
+  # Tile the CLI terminal left 55% and the viewer right 45% of the primary
+  # screen (KDE/KWin scripting over qdbus; silent no-op elsewhere).
+  command -v qdbus >/dev/null 2>&1 || return 0
+  local js name
+  name="blarrange$$"
+  js="/tmp/boardline-arrange-$$.js"
+  cat >"$js" <<EOF
+const area = workspace.clientArea(KWin.WorkArea, workspace.activeScreen, workspace.currentDesktop);
+const leftW = Math.round(area.width * 0.55);
+for (const w of workspace.windowList()) {
+  const cap = w.caption || '';
+  const cls = '' + (w.resourceClass || '');
+  if (cap.indexOf('Boardline viewer') !== -1 || cls.indexOf('viewer') !== -1) {
+    w.frameGeometry = Qt.rect(area.x + leftW, area.y, area.width - leftW, area.height);
+  } else if (cap.indexOf('Boardline CLI') !== -1 || cap.indexOf('tmux client') !== -1
+             || cap.indexOf('tmux attach') !== -1) {
+    w.frameGeometry = Qt.rect(area.x, area.y, leftW, area.height);
+  }
+}
+EOF
+  qdbus org.kde.KWin /Scripting org.kde.kwin.Scripting.loadScript "$js" "$name" >/dev/null 2>&1 || return 0
+  qdbus org.kde.KWin /Scripting org.kde.kwin.Scripting.start >/dev/null 2>&1 || true
+  sleep 0.5
+  qdbus org.kde.KWin /Scripting org.kde.kwin.Scripting.unloadScript "$name" >/dev/null 2>&1 || true
+  rm -f "$js"
+}
+
+# Launch a terminal attached to the session when started from a desktop
+# launcher (stdout is not a tty), then arrange both windows side by side.
+if [[ $NO_TERMINAL -eq 0 && $HAS_DISPLAY -eq 1 && ! -t 1 ]]; then
+  TERM_BIN=""
+  for cand in konsole alacritty x-terminal-emulator; do
+    if command -v "$cand" >/dev/null 2>&1; then TERM_BIN="$cand"; break; fi
+  done
+  if [[ -n "$TERM_BIN" ]]; then
+    "$TERM_BIN" -e "$TMUX_BIN" attach-session -t "$SESSION" >/dev/null 2>&1 &
+    echo "Terminal window launched ($TERM_BIN attached to $SESSION)"
+    sleep 2.5
+  fi
+fi
+
+if [[ $HAS_DISPLAY -eq 1 && $NO_VIEWER -eq 0 ]]; then
+  arrange_windows
+fi
+
+echo "Started tmux session '$SESSION' (socket $SOCKET)"
+echo "Attach with: $TMUX_BIN attach-session -t $SESSION"
+if [[ -t 1 ]]; then
+  exec "$TMUX_BIN" attach-session -t "$SESSION"
+fi

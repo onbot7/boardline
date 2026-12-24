@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+set -eu
+cd "$(dirname "$0")"
+if [[ -e /etc/NIXOS ]]; then
+  if [[ ! -x .runtime/bin/stockfish || runtime.nix -nt .runtime ]]; then
+    nix-build runtime.nix -o .runtime >/dev/null
+  fi
+  export PATH="$PWD/.runtime/bin:$PATH"
+  export PYTHONPATH="$PWD/.runtime/lib/python3.13/site-packages${PYTHONPATH:+:$PYTHONPATH}"
+  export QT_PLUGIN_PATH="/run/current-system/sw/lib/qt-6/plugins${QT_PLUGIN_PATH:+:$QT_PLUGIN_PATH}"
+  export SCRCPY_SERVER_PATH="${SCRCPY_SERVER_PATH:-$PWD/.runtime/share/scrcpy/scrcpy-server}"
+  export LD_LIBRARY_PATH="$PWD/.runtime/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+if [[ -x "$PWD/engines/stockfish19" && -z "${STOCKFISH:-}" ]]; then
+  export STOCKFISH="$PWD/engines/stockfish19"
+  export EVALFILE="$PWD/engines/nn-f12a5c2e781c.nnue"
+fi
+if [[ ! -x .venv/bin/python ]]; then
+  PYTHON_BIN="${PYTHON_BIN:-$(command -v python3 || true)}"
+  if command -v uv >/dev/null 2>&1; then
+    uv venv --python "$PYTHON_BIN"
+  else
+    "$PYTHON_BIN" -m venv .venv
+  fi
+fi
+if [[ ! -f .venv/.ready || requirements.txt -nt .venv/.ready ]]; then
+  if command -v uv >/dev/null 2>&1; then
+    uv pip install --python .venv/bin/python -r requirements.txt
+    if [[ ! -e /etc/NIXOS ]]; then
+      uv pip install --python .venv/bin/python PyQt6
+    fi
+  else
+    .venv/bin/python -m pip install --upgrade pip
+    .venv/bin/python -m pip install -r requirements.txt
+    if [[ ! -e /etc/NIXOS ]]; then
+      .venv/bin/python -m pip install PyQt6
+    fi
+  fi
+  touch .venv/.ready
+fi
+exec .venv/bin/python main.py "$@"
