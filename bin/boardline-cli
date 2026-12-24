@@ -2,7 +2,7 @@
 # Build (or attach to) the Boardline headless tmux session.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 cd "$ROOT"
 
 DEMO=0
@@ -13,10 +13,11 @@ SESSION=boardline
 SOCKET=""
 NO_VIEWER=0
 NO_TERMINAL=0
+DOCTOR=0
 
 usage() {
   cat <<'EOF'
-Usage: bin/boardline-cli [--demo] [--side auto|white|black] [--time SECONDS]
+Usage: bin/boardline-cli [doctor] [--demo] [--side auto|white|black] [--time SECONDS]
                          [--engine PATH] [--session NAME] [--socket PATH]
                          [--no-viewer]
 
@@ -29,11 +30,14 @@ The control log is written to <socket>.log.
 When a display is present and --no-viewer is not passed, also launches the
 thin PyQt6 viewer window (viewer.py) in a tmux window named "viewer".
 Without --demo the mirror worker connects to the USB phone (ANDROID_SERIAL).
+
+Run "bin/boardline-cli doctor" to check the runtime, engine, phone and scrcpy.
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    doctor) DOCTOR=1; shift ;;
     --demo) DEMO=1; shift ;;
     --side) SIDE="${2:?--side needs auto|white|black}"; shift 2 ;;
     --time) TIME="${2:?--time needs a number}"; shift 2 ;;
@@ -141,6 +145,146 @@ VIEWER_ENV_ARGS=(env
   "QT_PLUGIN_PATH=$RUNTIME_QT")
 
 quote() { printf '%q ' "$@"; }
+
+doctor() {
+  local R="" B="" D="" GR="" YE="" RE="" GREY=""
+  if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+    R=$'\e[0m'; B=$'\e[1m'; D=$'\e[2m'
+    GR=$'\e[38;5;42m'; YE=$'\e[38;5;214m'; RE=$'\e[38;5;196m'; GREY=$'\e[38;5;245m'
+  fi
+  local fails=0 warns=0
+  ok() { printf '  %s✓%s %s\n' "$GR" "$R" "$1"; }
+  bad() { printf '  %s✗%s %s\n' "$RE" "$R" "$1"; fails=$((fails + 1)); }
+  warning() { printf '  %s!%s %s\n' "$YE" "$R" "$1"; warns=$((warns + 1)); }
+  note() { printf '  %s·%s %s\n' "$GREY" "$R" "$1"; }
+
+  printf '%sBoardline doctor%s\n' "$B" "$R"
+  printf '%s──────────────────────────────────────────────────────%s\n\n' "$D" "$R"
+
+  if [[ -x "$PY" ]]; then
+    if "${ENV_ARGS[@]}" QT_QPA_PLATFORM=offscreen "$PY" -c 'import chess, numpy, PIL, av' >/dev/null 2>&1; then
+      ok "Python environment (.venv + requirements)"
+    else
+      bad "Python imports failed (chess/numpy/PIL/av); run ./run once or reinstall"
+    fi
+    if "${ENV_ARGS[@]}" QT_QPA_PLATFORM=offscreen "$PY" -c 'import PyQt6.QtWidgets' >/dev/null 2>&1; then
+      ok "PyQt6 viewer available"
+    else
+      warning "PyQt6 import failed; the viewer window will not start"
+    fi
+  else
+    bad "Missing .venv/bin/python; run ./run once or reinstall"
+  fi
+
+  local engine=""
+  if [[ -n "$ENGINE_PATH" && -x "$ENGINE_PATH" ]]; then
+    engine="$ENGINE_PATH"
+  else
+    engine="$(command -v stockfish || true)"
+  fi
+  if [[ -n "$engine" ]]; then
+    local uci_out="" name=""
+    uci_out="$("${ENV_ARGS[@]}" timeout 5 "$engine" <<< $'uci\nquit' 2>/dev/null || true)"
+    name="$(printf '%s\n' "$uci_out" | grep -m1 '^id name' || true)"
+    if [[ -n "$name" ]]; then
+      ok "Engine: ${name#id name }"
+    else
+      bad "Engine did not answer UCI: $engine"
+    fi
+  else
+    bad "No Stockfish engine (engines/stockfish19 missing and stockfish not on PATH)"
+  fi
+
+  local tmux_bin=""
+  tmux_bin="$(command -v tmux || true)"
+  if [[ -z "$tmux_bin" ]]; then
+    local cand
+    for cand in /nix/store/*-tmux-*/bin/tmux; do
+      [[ -x "$cand" ]] && tmux_bin="$cand"
+    done
+  fi
+  if [[ -n "$tmux_bin" ]]; then
+    ok "tmux: $("$tmux_bin" -V 2>/dev/null || echo present)"
+  else
+    bad "tmux not found"
+  fi
+
+  if ! command -v adb >/dev/null 2>&1; then
+    bad "adb not found (install android-tools / adb)"
+  else
+    local devices="" line="" want="${ANDROID_SERIAL:-}"
+    devices="$(adb devices 2>/dev/null | awk 'NR > 1 && NF >= 2 { print $1 " " $2 }' || true)"
+    if [[ -n "$want" ]]; then
+      line="$(printf '%s\n' "$devices" | awk -v s="$want" '$1 == s { print }' || true)"
+    else
+      line="$(printf '%s\n' "$devices" | head -1 || true)"
+    fi
+    if [[ "$line" == *" device"* ]]; then
+      ok "adb device: $line"
+      local target=()
+      [[ -n "$want" ]] && target=(-s "$want")
+      local scrcpy_on="" n=0
+      scrcpy_on="$(adb "${target[@]}" shell 'ps -A -o PID,ARGS 2>/dev/null | grep com.genymobile.scrcpy.Server | grep -v grep' 2>/dev/null || true)"
+      if [[ -n "$scrcpy_on" ]]; then
+        n="$(printf '%s\n' "$scrcpy_on" | wc -l | tr -d ' ')"
+      fi
+      if [[ "$n" -gt 0 ]]; then
+        warning "$n scrcpy server(s) running on the phone; Boardline stops them on connect"
+      else
+        ok "No other scrcpy running on the phone"
+      fi
+      local jars=0
+      jars="$(adb "${target[@]}" shell 'ls /data/local/tmp/chess-*.jar 2>/dev/null | wc -l' 2>/dev/null | tr -d ' \r' || true)"
+      if [[ "$jars" =~ ^[0-9]+$ && "$jars" -gt 0 ]]; then
+        warning "$jars stale Boardline jar(s) on the phone; cleaned on next connect"
+      fi
+    elif [[ "$line" == *"unauthorized"* ]]; then
+      bad "adb device $line; accept the USB debugging prompt on the phone"
+    else
+      bad "No authorized adb device${want:+ (expected $want)}; connect USB and enable debugging"
+    fi
+  fi
+
+  local want_sha="7adb82c9634e015df3b34d7eef44a2a0fde4cd2a5d302a886e438e47f15c1739"
+  if [[ -n "$SERVER_PATH" && -f "$SERVER_PATH" ]]; then
+    local got=""
+    got="$(sha256sum "$SERVER_PATH" 2>/dev/null | awk '{ print $1 }' || true)"
+    if [[ "$got" == "$want_sha" ]]; then
+      ok "scrcpy 5.1 server (checksum verified)"
+    else
+      warning "scrcpy server at $SERVER_PATH has an unexpected checksum ($got)"
+    fi
+  else
+    bad "scrcpy server missing (run ./install.sh or ./run once)"
+  fi
+
+  if [[ $HAS_DISPLAY -eq 1 ]]; then
+    ok "Display available (viewer window will open)"
+  else
+    warning "No DISPLAY/WAYLAND_DISPLAY; the viewer window is disabled"
+  fi
+  if [[ -n "$tmux_bin" ]] && "$tmux_bin" has-session -t "$SESSION" 2>/dev/null; then
+    ok "Boardline session '$SESSION' is running"
+  else
+    note "Boardline session '$SESSION' is not running (start it with: boardline)"
+  fi
+
+  printf '\n'
+  if [[ $fails -gt 0 ]]; then
+    printf '  %s%d failed%s, %s%d warning(s)%s\n\n' "$RE" "$fails" "$R" "$YE" "$warns" "$R"
+    return 1
+  fi
+  if [[ $warns -gt 0 ]]; then
+    printf '  %sAll checks passed%s, %s%d warning(s)%s\n\n' "$GR" "$R" "$YE" "$warns" "$R"
+  else
+    printf '  %sAll checks passed%s\n\n' "$GR" "$R"
+  fi
+  return 0
+}
+
+if [[ $DOCTOR -eq 1 ]]; then
+  if doctor; then exit 0; else exit 1; fi
+fi
 
 # The engine is pinned to the two physical cores (0,1) inside
 # workers/control.py; mirror, control and the viewer run on the SMT

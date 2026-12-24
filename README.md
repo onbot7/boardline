@@ -14,18 +14,22 @@ exists for interactive use and is what `./run --test` drives.
 
 ## Install
 
-Run the installer from a checkout:
+One line, no checkout needed:
+
+```
+curl -fsSL https://raw.githubusercontent.com/onbot7/boardline/main/install.sh | bash
+```
+
+Or from a checkout:
 
 ```
 ./install.sh
 ```
 
-When the script is piped there is no checkout to copy from, so point it at the
-repository URL (or a local directory):
-
-```
-curl -fsSL <raw-install.sh-url> | BOARDLINE_REPO_URL=<repo-url> bash
-```
+After installing, run `boardline` from a terminal (installed as
+`~/.local/bin/boardline`) or `bin/boardline-cli` directly. `boardline doctor`
+checks the Python environment, engine, tmux, adb/phone, scrcpy server and
+display before starting.
 
 The installer detects the distribution and installs the system packages with
 sudo: apt (Debian, Ubuntu, Mint, Pop), dnf/yum (Fedora, RHEL), pacman (Arch,

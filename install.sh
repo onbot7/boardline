@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Boardline installer for Linux distributions.
 #
-#   ./install.sh                 install from this checkout
-#   curl -fsSL <raw-url>/install.sh | BOARDLINE_REPO_URL=<repo-url> bash
+#   ./install.sh
+#   curl -fsSL https://raw.githubusercontent.com/onbot7/boardline/main/install.sh | bash
 #
 # Supported package managers: apt (Debian/Ubuntu/Mint/Pop),
 # dnf/yum (Fedora/RHEL), pacman (Arch/Manjaro), zypper (openSUSE),
@@ -11,6 +11,8 @@
 set -Eeuo pipefail
 
 INSTALL_DIR="${BOARDLINE_DIR:-$HOME/.local/share/boardline}"
+REPO_URL="https://github.com/onbot7/boardline"
+REPO_BRANCH="main"
 NO_DEPS=0
 NO_DESKTOP=0
 TOTAL_STEPS=6
@@ -64,6 +66,7 @@ trap cleanup EXIT
 usage() {
   cat <<'EOF'
 Usage: install.sh [options]
+       curl -fsSL https://raw.githubusercontent.com/onbot7/boardline/main/install.sh | bash
 
 Options:
   --dir PATH      install directory (default: ~/.local/share/boardline)
@@ -73,10 +76,6 @@ Options:
 
 Environment:
   BOARDLINE_DIR       same as --dir
-  BOARDLINE_REPO_URL  repository URL (or local directory) used when the
-                      script is piped (curl | bash) instead of run from a
-                      checkout
-  BOARDLINE_SRC       local source checkout to install from
   ANDROID_SERIAL      USB device serial for adb (optional)
 EOF
 }
@@ -229,22 +228,19 @@ resolve_source() {
       SRC="$here"; SOURCE_KIND="checkout"; return
     fi
   fi
-  if [[ -n "${BOARDLINE_SRC:-}" ]]; then
-    [[ -f "$BOARDLINE_SRC/board.py" ]] || die "BOARDLINE_SRC does not contain board.py: $BOARDLINE_SRC"
-    SRC="$BOARDLINE_SRC"; SOURCE_KIND="dir"; return
-  fi
-  local url="${BOARDLINE_REPO_URL:-}"
-  [[ -n "$url" ]] || die "Not run from a checkout. Set BOARDLINE_REPO_URL to the repository URL (or a local path), e.g. BOARDLINE_REPO_URL=https://github.com/<owner>/boardline bash"
+  local url="$REPO_URL"
   TMP_SRC="$(mktemp -d)"
   if [[ -d "$url" ]]; then
     cp -a "$url/." "$TMP_SRC/"
     SRC="$TMP_SRC"; SOURCE_KIND="dir"
-  elif command -v git >/dev/null 2>&1 && [[ "$url" != *.tar.gz && "$url" != *.tgz ]]; then
-    git clone --depth 1 -q "$url" "$TMP_SRC/repo" || die "git clone failed: $url"
+  elif command -v git >/dev/null 2>&1; then
+    git clone --depth 1 -q --branch "$REPO_BRANCH" "$url" "$TMP_SRC/repo" || \
+      git clone --depth 1 -q "$url" "$TMP_SRC/repo" || die "Could not clone $url (is the repository public yet?)"
     SRC="$TMP_SRC/repo"; SOURCE_KIND="git"
   else
     mkdir -p "$TMP_SRC/repo"
-    curl -fsSL --retry 3 "$url" | tar -xz -C "$TMP_SRC/repo" --strip-components=1 || die "download failed: $url"
+    curl -fsSL --retry 3 "${url%/}/archive/refs/heads/${REPO_BRANCH}.tar.gz" | \
+      tar -xz -C "$TMP_SRC/repo" --strip-components=1 || die "Could not download ${url} (is the repository public yet?)"
     SRC="$TMP_SRC/repo"; SOURCE_KIND="tarball"
   fi
 }
@@ -382,6 +378,8 @@ summary() {
   printf '\n'
   printf '  %sTry without a phone%s\n' "$B" "$R"
   printf '    %s\n' "$INSTALL_DIR/bin/boardline-cli --demo"
+  printf '  %sDiagnose the installation%s\n' "$B" "$R"
+  printf '    %sboardline doctor\n' "$INSTALL_DIR/bin/boardline-cli doctor"
   printf '  %sRun the test suite%s\n' "$B" "$R"
   printf '    %s/run --test\n' "$INSTALL_DIR"
   printf '  %sPlay on a USB phone%s\n' "$B" "$R"
