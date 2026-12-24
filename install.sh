@@ -379,7 +379,7 @@ summary() {
   printf '  %sTry without a phone%s\n' "$B" "$R"
   printf '    %s\n' "$INSTALL_DIR/bin/boardline-cli --demo"
   printf '  %sDiagnose the installation%s\n' "$B" "$R"
-  printf '    %sboardline doctor\n' "$INSTALL_DIR/bin/boardline-cli doctor"
+  printf '    %s doctor\n' "$INSTALL_DIR/bin/boardline-cli"
   printf '  %sRun the test suite%s\n' "$B" "$R"
   printf '    %s/run --test\n' "$INSTALL_DIR"
   printf '  %sPlay on a USB phone%s\n' "$B" "$R"
