@@ -236,6 +236,7 @@ export LD_LIBRARY_PATH="$PWD/.runtime/lib" PYTHONPATH="$PWD"
 
 ## Licensing
 
-No license file is included in this repository. Third-party components keep
-their own licenses: Stockfish is GPL-3.0-or-later, python-chess is
-GPL-3.0-or-later, scrcpy is Apache-2.0, PyQt6 is GPL-3.0 (or commercial).
+Boardline is licensed under the [GNU General Public License v3.0 or later](LICENSE)
+(`GPL-3.0-or-later`). Third-party components keep their own licenses:
+Stockfish is GPL-3.0-or-later, python-chess is GPL-3.0-or-later, scrcpy is
+Apache-2.0, and PyQt6 is GPL-3.0 (or commercial).
